@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Street Lighter</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+<style>
+  html,body{margin:0;background:#000;color:#eee;font-family:monospace;height:100%}
+  body{display:flex;flex-direction:column;align-items:center;justify-content:center}
+  #stage{display:flex;align-items:center;justify-content:center;gap:14px;width:100%}
+  #mid{display:flex;flex-direction:column;align-items:center;min-width:0}
+  canvas{background:#000;max-width:calc(100vw - 460px);max-height:78vh;image-rendering:pixelated}
+  #help{margin-top:10px;font-size:13px;text-align:center;line-height:1.5;color:#bbb}
+  b{color:#ffd54a}
+  /* blocky retro control panels, one each side */
+  .side{width:200px;flex:none;padding:12px 10px;background:#000;border:4px solid var(--c);box-shadow:4px 4px 0 var(--c);font:8px/1.5 "Press Start 2P",monospace;color:#fff}
+  .side h2{margin:0 0 10px;font:12px/1.3 "Press Start 2P",monospace;color:var(--c);text-align:center}
+  .side div{display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-top:2px dashed #333}
+  .side kbd{min-width:14px;text-align:center;padding:4px 5px;background:var(--c);color:#000;font:8px "Press Start 2P",monospace;box-shadow:2px 2px 0 #fff}
+  #p1{--c:#e23b3b} #p2{--c:#4f86ff}
+  @media(max-width:900px){.side{display:none}canvas{max-width:100vw}}
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="side" id="p1"><h2>P1</h2>
+    <div>Move<kbd>A / D</kbd></div><div>Jump<kbd>W</kbd></div><div>Punch<kbd>F</kbd></div><div>Kick<kbd>G</kbd></div>
+    <div>Fireball<kbd>R</kbd></div><div>Snowball<kbd>T</kbd></div><div>Wind<kbd>E</kbd></div><div>Sword<kbd>Q</kbd></div>
+  </div>
+  <div id="mid">
+    <canvas id="c" width="960" height="540"></canvas>
+    <button id="boxBtn" style="margin-top:8px;padding:6px 14px;font:bold 13px monospace;background:#000;color:#ffd54a;border:2px solid #fff;cursor:pointer">Show hitboxes</button>
+    <div id="help">
+      <b>B</b> or the button: show/hide hitboxes · <b>M</b> music on/off · <b>Enter</b> next round · first to 2 round wins takes the match · 120s timer: most damage taken loses
+    </div>
+  </div>
+  <div class="side" id="p2"><h2>P2</h2>
+    <div>Move<kbd>J / L</kbd></div><div>Jump<kbd>I</kbd></div><div>Punch<kbd>K</kbd></div><div>Kick<kbd>O</kbd></div>
+    <div>Fireball<kbd>P</kbd></div><div>Snowball<kbd>U</kbd></div><div>Wind<kbd>Y</kbd></div><div>Sword<kbd>H</kbd></div>
+  </div>
+</div>
+<script>
+// ============================================================
+//  CONFIG — tweak the numbers here
+// ============================================================
+const CONFIG = {
+  width: 960, height: 540, ground: 450,
+  walkSpeed: 3.5, jumpPower: 15, gravity: 0.8,
+  airControl: 0.35,   // how strongly you can steer in mid-air (0 = none)
+
+  // ---- HEALTH SYSTEM (placeholder — to be specified) ----
+  // All health rules live here + in applyDamage() below.
+  health: {
+    max: 200,
+    damage: { punch: 10, kick: 15, fireball: 20, snowball: 20, wind: 22, sword: 25 },
+  },
+
+  // Frame data (60 fps). hitbox is relative to the fighter's feet,
+  // measured in the direction they face (mirrored automatically).
+  moves: {
+    punch:    { startup: 5,  active: 4, recovery: 9,  hitbox: { x: 18, y: -96, w: 58, h: 22 }, knockback: 4, stun: 16, cooldown: 60 },
+    kick:     { startup: 8,  active: 5, recovery: 14, hitbox: { x: 14, y: -62, w: 74, h: 24 }, knockback: 7, stun: 22, cooldown: 60 },
+    fireball: { startup: 12, active: 1, recovery: 26, speed: 7, size: 38, knockback: 8, stun: 24, cooldown: 120 },
+    snowball: { startup: 10, active: 1, recovery: 22, speed: 5, size: 30, knockback: 6, stun: 22, cooldown: 300 },   // 5 second cooldown
+    // wind tunnel: a long, wide gust in front of the fighter. Jump over it to dodge. Huge knockback.
+    wind:     { startup: 14, active: 18, recovery: 22, hitbox: { x: 20, y: -110, w: 300, h: 110 }, knockback: 16, stun: 30, cooldown: 240 },
+    // sword dash: a sword appears in the hand, the fighter lunges forward `dash` px per frame while the slash is active
+    sword:    { startup: 8,  active: 12, recovery: 20, hitbox: { x: 10, y: -110, w: 110, h: 90 }, knockback: 9, stun: 24, cooldown: 360, dash: 11 },
+  },
+};
+
+// ============================================================
+//  HEALTH SYSTEM (single place all damage goes through)
+// ============================================================
+function applyDamage(target, amount, moveName) {
+  target.hp = Math.max(0, target.hp - amount);
+  return target.hp <= 0; // true = knocked out
+}
+
+// ============================================================
+//  Setup
+// ============================================================
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const W = CONFIG.width, H = CONFIG.height, GROUND = CONFIG.ground;
+
+// ---- sound: retro "victory" jingle made with the Web Audio API (no sound files) ----
+let audioCtx = null;   // created on the first key press (browsers only allow sound after a user action)
+function playVictory() {
+  if (!audioCtx) return;
+  // [frequency in Hz, start time in s, length in s]: C5 E5 G5 then a long high C6
+  const notes = [[523.25, 0, .12], [659.25, .12, .12], [783.99, .24, .12], [1046.5, .36, .55]];
+  for (const [freq, t, len] of notes) {
+    const osc = audioCtx.createOscillator(), vol = audioCtx.createGain();
+    const start = audioCtx.currentTime + t;
+    osc.type = 'square'; osc.frequency.value = freq;                    // square wave = chiptune sound
+    vol.gain.setValueAtTime(0.0001, start);
+    vol.gain.exponentialRampToValueAtTime(0.15, start + 0.01);
+    vol.gain.exponentialRampToValueAtTime(0.0001, start + len);
+    osc.connect(vol); vol.connect(audioCtx.destination);
+    osc.start(start); osc.stop(start + len + 0.05);
+  }
+}
+
+// ---- background music: a simple tense loop, generated live (no sound files) ----
+// A low bass line wobbling between A and B-flat (a tense half-step), a heartbeat thump,
+// and sparse high stabs. It speeds up when the round timer gets low. Press M to mute.
+let musicOn = true, nextNoteTime = 0, musicStep = 0;
+const BASS  = [110, 110, 116.54, 110, 110, 110, 116.54, 103.83];                       // A A Bb A  A A Bb G#
+const STAB  = [0, 0, 0, 0, 0, 0, 622.25, 0, 0, 0, 0, 0, 0, 0, 466.16, 0];              // eerie high notes
+const BEAT  = [1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0];                       // lub-dub heartbeat
+function tone(freq, start, len, type, vol) {
+  const osc = audioCtx.createOscillator(), g = audioCtx.createGain();
+  osc.type = type; osc.frequency.value = freq;
+  g.gain.setValueAtTime(vol, start);
+  g.gain.exponentialRampToValueAtTime(0.0001, start + len);
+  osc.connect(g); g.connect(audioCtx.destination);
+  osc.start(start); osc.stop(start + len + 0.02);
+}
+function musicTick() {                                   // runs every 100 ms, schedules notes slightly ahead
+  if (!audioCtx) return;
+  const now = audioCtx.currentTime;
+  if (!musicOn || roundOver) { nextNoteTime = now + 0.1; return; }   // silent between rounds so the victory jingle is clear
+  if (nextNoteTime < now) nextNoteTime = now + 0.05;
+  const stepLen = timer < 1200 ? 0.17 : 0.25;                       // faster in the last 20 seconds
+  while (nextNoteTime < now + 0.3) {
+    const s = musicStep % 16, t = nextNoteTime;
+    tone(BASS[s % 8], t, stepLen * 0.9, 'square', 0.04);
+    if (STAB[s]) tone(STAB[s], t, stepLen * 2, 'triangle', 0.05);
+    if (BEAT[s]) tone(55, t, 0.18, 'sine', 0.22);
+    nextNoteTime += stepLen; musicStep++;
+  }
+}
+setInterval(musicTick, 100);
+
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  audioCtx.resume();
+  if (e.code === 'KeyB') toggleBoxes();
+  if (e.code === 'KeyM') musicOn = !musicOn;
+  if (e.code === 'Enter' && roundOver) nextRound();
+  if (e.code === 'Space') e.preventDefault();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+
+let showBoxes = false;      // hitboxes hidden by default; button (or B) reveals them
+const boxBtn = document.getElementById('boxBtn');
+function toggleBoxes() {
+  showBoxes = !showBoxes;
+  boxBtn.textContent = showBoxes ? 'Hide hitboxes' : 'Show hitboxes';
+}
+boxBtn.onclick = () => { toggleBoxes(); boxBtn.blur(); };   // blur so Enter/Space don't re-press it
+let hitstop = 0, shake = 0;
+let sparks = [], projectiles = [];
+let roundOver = false, winner = null;
+// ---- round system: first to ROUNDS_TO_WIN takes the match (best of 3) ----
+const ROUNDS_TO_WIN = 2;
+// ---- round timer: when it hits 0 the fighter who took the most damage loses ----
+const ROUND_TIME = 120;                  // seconds per round
+let timer = ROUND_TIME * 60, timeUp = false;
+let round = 1, matchOver = false;
+let intro = 120;        // frames of "ROUND n / FIGHT!" before controls unlock
+let endTimer = 0;       // frames since the round ended (drives sign pop-in + auto-advance)
+
+const rectsOverlap = (a, b) =>
+  a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+
+// ============================================================
+//  Fighter  (one class — both players use it; P2 is simply
+//  the same character mirrored by `facing`)
+// ============================================================
+class Fighter {
+  constructor(x, facing, palette, controls, name) {
+    this.startX = x; this.startFacing = facing;
+    this.palette = palette; this.controls = controls; this.name = name;
+    this.wins = 0;
+    this.reset();
+  }
+  reset() {
+    this.x = this.startX; this.y = GROUND;
+    this.vx = 0; this.vy = 0;
+    this.facing = this.startFacing;
+    this.hp = CONFIG.health.max;
+    this.state = 'idle';       // idle | walk | jump | attack | hit | ko
+    this.attack = null;        // { name, frame, hasHit }
+    this.stun = 0;
+    this.cooldowns = { punch: 0, kick: 0, fireball: 0, snowball: 0, wind: 0, sword: 0 };
+    this.combo = { hits: 0, dmg: 0, timer: 0 };   // current combo: hits landed in a row, total damage, frames left in the window
+    this.bestCombo = 0;                          // biggest combo this round   // frames left per move
+    this.walkT = 0;
+  }
+  get onGround() { return this.y >= GROUND; }
+
+  // Hurtbox: where this fighter can be hit
+  hurtbox() {
+    if (this.state === 'ko') return { x: this.x - 55, y: this.y - 35, w: 110, h: 35 };
+    return { x: this.x - 22, y: this.y - 118, w: 44, h: 118 };
+  }
+  // Hitbox: the active attack area (null when not attacking / not active)
+  hitbox() {
+    const a = this.attack;
+    if (!a || !CONFIG.moves[a.name].hitbox) return null;   // projectile moves have no melee hitbox
+    const m = CONFIG.moves[a.name];
+    if (a.frame <= m.startup || a.frame > m.startup + m.active) return null;
+    const r = m.hitbox;
+    const left = this.facing > 0 ? this.x + r.x : this.x - r.x - r.w;
+    return { x: left, y: this.y + r.y, w: r.w, h: r.h };
+  }
+
+  startAttack(name) {
+    this.state = 'attack';
+    this.attack = { name, frame: 0, hasHit: false };
+    this.vx = 0;
+  }
+
+  update(opp) {
+    const c = this.controls;
+    for (const n in this.cooldowns) if (this.cooldowns[n] > 0) this.cooldowns[n]--;
+
+    // Always face the opponent while free to act on the ground
+    if (this.onGround && (this.state === 'idle' || this.state === 'walk'))
+      this.facing = opp.x >= this.x ? 1 : -1;
+
+    if (this.state === 'ko') {
+      this.vx *= 0.9;
+    } else if (this.state === 'hit') {
+      this.vx *= 0.88;
+      if (--this.stun <= 0) this.state = 'idle';
+    } else if (this.state === 'attack') {
+      const a = this.attack, m = CONFIG.moves[a.name];
+      a.frame++;
+      if (a.name === 'sword' && a.frame > m.startup && a.frame <= m.startup + m.active)
+        this.x += this.facing * m.dash;                 // sword dash: lunge forward while slashing
+      if ((a.name === 'fireball' || a.name === 'snowball') && a.frame === m.startup + 1) {
+        projectiles.push({
+          owner: this, kind: a.name, x: this.x + this.facing * 50, y: this.y - 80,
+          vx: this.facing * m.speed, size: m.size, dead: false,
+        });
+      }
+      // melee hit detection
+      const hb = this.hitbox();
+      const airborne = opp.y < GROUND - 20;           // wind tunnel is a ground attack: jumping over it dodges it
+      if (hb && !a.hasHit && !(a.name === 'wind' && airborne) && rectsOverlap(hb, opp.hurtbox())) {
+        a.hasHit = true;
+        opp.takeHit(a.name, this, hb);
+      }
+      if (a.frame >= m.startup + m.active + m.recovery) {
+        this.attack = null; this.state = 'idle';
+      }
+    } else if (!roundOver && intro <= 0) {
+      // ----- free movement -----
+      let dir = 0;
+      if (keys[c.left]) dir -= 1;
+      if (keys[c.right]) dir += 1;
+      if (this.onGround) {
+        this.vx = dir * CONFIG.walkSpeed;
+        this.state = dir ? 'walk' : 'idle';
+        if (keys[c.up]) { this.vy = -CONFIG.jumpPower; this.state = 'jump'; }
+        // every move has its own cooldown (CONFIG.moves[name].cooldown, in frames)
+        const tryMove = n => {
+          if (this.cooldowns[n] > 0) return false;
+          this.cooldowns[n] = CONFIG.moves[n].cooldown;
+          this.startAttack(n); return true;
+        };
+        if (keys[c.punch] && tryMove('punch')) { /* started a punch */ }
+        else if (keys[c.kick] && tryMove('kick')) { /* started a kick */ }
+        else if (keys[c.fire] && tryMove('fireball')) { /* started a fireball */ }
+        else if (keys[c.snow] && tryMove('snowball')) { /* started a snowball */ }
+        else if (keys[c.wind] && tryMove('wind')) { /* started the wind */ }
+        else if (keys[c.sword]) tryMove('sword');
+      } else {
+        // air control: steer a little while jumping (keeps your takeoff momentum, nudged by the keys)
+        // limit is 60% of walking speed (or your takeoff speed if you were already faster)
+        const limit = Math.max(CONFIG.walkSpeed * 0.6, Math.abs(this.vx));
+        this.vx = Math.max(-limit, Math.min(limit, this.vx + dir * CONFIG.airControl));
+      }
+    }
+
+    // locked (intro / round over): stop sliding
+    if ((roundOver || intro > 0) && this.onGround && this.state !== 'ko' && this.state !== 'hit') {
+      this.vx = 0; if (this.state === 'walk') this.state = 'idle';
+    }
+
+    // physics
+    this.x += this.vx;
+    if (!this.onGround || this.vy < 0) {
+      this.vy += CONFIG.gravity;
+      this.y += this.vy;
+      if (this.y >= GROUND) { this.y = GROUND; this.vy = 0; if (this.state === 'jump') this.state = 'idle'; }
+      else if (this.state === 'idle' || this.state === 'walk') this.state = 'jump';
+    }
+    this.x = Math.max(40, Math.min(W - 40, this.x));
+    if (this.state === 'walk') this.walkT += 0.25;
+  }
+
+  takeHit(moveName, attacker, hb) {
+    const m = CONFIG.moves[moveName];
+    const dmg = CONFIG.health.damage[moveName];
+    const ko = applyDamage(this, dmg, moveName);
+    registerHit(attacker.fighter || attacker, this, dmg);   // combo tracking (projectiles pass their owner)
+    this.attack = null;
+    this.state = ko ? 'ko' : 'hit';
+    this.stun = m.stun;
+    this.vx = attacker.facing * m.knockback;
+    if (ko) { this.vx = attacker.facing * (m.knockback + 3); endRound(this); }
+    // juice
+    hitstop = moveName === 'kick' ? 7 : 5;
+    shake = (moveName === 'fireball' || moveName === 'wind' || moveName === 'sword') ? 10 : 6;
+    spawnSparks(hb ? hb.x + (attacker.facing > 0 ? hb.w : 0) : this.x, hb ? hb.y + hb.h / 2 : this.y - 80);
+  }
+
+  // ---------------- drawing ----------------
+  draw() {
+    const p = this.palette;
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.scale(this.facing, 1);          // <- the mirroring: same art, flipped
+    // shadow
+    ctx.fillStyle = 'rgba(0,0,0,.35)';
+    ctx.beginPath(); ctx.ellipse(0, GROUND - this.y + 2, 34, 7, 0, 0, 7); ctx.fill();
+
+    const st = this.state, a = this.attack;
+    if (st === 'ko') { ctx.rotate(-1.45); ctx.translate(0, -18); }
+    else if (st === 'hit') ctx.rotate(-0.12);
+
+    const R = (x, y, w, h, col) => { ctx.fillStyle = col; ctx.fillRect(x, y, w, h); };
+    const stride = 0;   // feet stay planted while walking (no leg swing)
+    const air = false;   // legs don't tuck in the air
+    const kicking = st === 'attack' && a.name === 'kick' && a.frame > CONFIG.moves.kick.startup - 3;   // leg extends for a kick
+
+    // back leg
+    R(-14 + (air ? -6 : -stride), -44, 13, 44 - (air ? 12 : 0), p.pants);
+    R(-16 + (air ? -6 : -stride), -8 - (air ? 12 : 0), 17, 8, p.shoe);
+    // front leg / kick
+    if (kicking) {
+      R(2, -58, 72, 14, p.pants);
+      R(64, -62, 16, 20, p.shoe);
+    } else {
+      R(2 + (air ? 8 : stride), -44, 13, 44 - (air ? 14 : 0), p.pants);
+      R(1 + (air ? 8 : stride), -8 - (air ? 14 : 0), 18, 8, p.shoe);
+    }
+    // torso
+    R(-18, -88, 36, 46, p.shirt);
+    R(-18, -50, 36, 6, p.belt);
+    // head
+    R(-13, -120, 30, 32, p.skin);                      // square block head
+    R(-13, -112, 30, 6, p.band);                       // headband
+    R(8, -102, 6, 6, '#111');                          // eye
+    // arms
+    if (st === 'attack' && a.name === 'punch') {
+      const ext = a.frame > CONFIG.moves.punch.startup - 2;
+      R(6, -92, ext ? 62 : 24, 13, p.skin);
+      R(ext ? 62 : 24, -95, 14, 18, p.glove);
+      R(-22, -84, 16, 10, p.skin);                    // rear guard
+    } else if (st === 'attack' && a.name === 'fireball') {
+      const t = Math.min(1, a.frame / CONFIG.moves.fireball.startup);
+      R(6, -84, 18 + 22 * t, 13, p.skin);
+      R(6, -70, 18 + 22 * t, 13, p.skin);
+      if (a.frame <= CONFIG.moves.fireball.startup + 8) {
+        ctx.fillStyle = 'rgba(255,170,40,.85)';
+        ctx.beginPath(); ctx.arc(52, -74, 8 + 8 * t, 0, 7); ctx.fill();
+      }
+    } else if (st === 'attack' && a.name === 'sword') {
+      const sm = CONFIG.moves.sword, slashing = a.frame > sm.startup && a.frame <= sm.startup + sm.active;
+      R(6, -90, 28, 12, p.skin); R(-20, -80, 18, 10, p.skin);            // sword arm
+      R(26, -94, 8, 6, '#6b3d1a'); R(32, -106, 6, 28, '#c9a227');        // hilt + guard
+      R(38, -98, 82, 9, '#dfe9f5'); R(38, -98, 82, 3, '#ffffff');        // blade
+      if (a.frame <= 3) { R(44, -118, 12, 12, '#fff'); R(84, -86, 12, 12, '#fff'); R(110, -112, 10, 10, '#9fd8ff'); }  // spawn flash
+      if (slashing) {
+        R(124, -122, 6, 14, '#fff'); R(132, -108, 6, 32, '#fff'); R(124, -76, 6, 14, '#fff');   // slash arc
+        for (let i = 0; i < 3; i++) R(-34 - i * 14, -100 + i * 28, 36 + i * 8, 4, '#9fd8ff');  // dash speed lines
+      }
+    } else if (st === 'attack' && a.name === 'wind') {
+      const wm = CONFIG.moves.wind, t = Math.min(1, a.frame / wm.startup);
+      R(6, -84, 18 + 22 * t, 13, p.skin); R(6, -70, 18 + 22 * t, 13, p.skin);   // both palms pushed forward
+      if (a.frame > wm.startup && a.frame <= wm.startup + wm.active) {          // gust streaks rushing forward
+        for (let i = 0; i < 10; i++) {
+          const gx = 40 + ((a.frame * 16 + i * 61) % 250), gy = -104 + (i * 37) % 96;
+          R(gx, gy, 34, 5, i % 2 ? '#ffffff' : '#9fd8ff');
+        }
+      }
+    } else if (st === 'attack' && a.name === 'snowball') {
+      const t = Math.min(1, a.frame / CONFIG.moves.snowball.startup);
+      R(6, -92 - 10 * (1 - t), 20 + 18 * t, 12, p.skin);          // throwing arm
+      R(-20, -80, 18, 10, p.skin);
+      if (a.frame <= CONFIG.moves.snowball.startup) {              // snowball in hand
+        R(26 + 18 * t, -112 - 10 * (1 - t), 16, 16, '#9fd8ff'); R(28 + 18 * t, -110 - 10 * (1 - t), 12, 12, '#fff');
+      }
+    } else {
+      R(6, -84, 26, 11, p.skin); R(30, -87, 12, 16, p.glove);     // front guard
+      R(-20, -80, 18, 10, p.skin);
+    }
+    ctx.restore();
+  }
+}
+
+const P1 = new Fighter(260, 1,
+  { skin: '#f0c090', shirt: '#e23b3b', pants: '#f4f4f4', belt: '#222', shoe: '#222', glove: '#ffd54a', band: '#fff' },
+  { left: 'KeyA', right: 'KeyD', up: 'KeyW', punch: 'KeyF', kick: 'KeyG', fire: 'KeyR', snow: 'KeyT', wind: 'KeyE', sword: 'KeyQ' }, 'P1');
+const P2 = new Fighter(700, -1,
+  { skin: '#f0c090', shirt: '#3b6ee2', pants: '#f4f4f4', belt: '#222', shoe: '#222', glove: '#7fe0ff', band: '#fff' },
+  { left: 'KeyJ', right: 'KeyL', up: 'KeyI', punch: 'KeyK', kick: 'KeyO', fire: 'KeyP', snow: 'KeyU', wind: 'KeyY', sword: 'KeyH' }, 'P2');
+const fighters = [P1, P2];
+
+// ---- combo tracker: hits by the same fighter within COMBO_WINDOW frames of each other chain together ----
+const COMBO_WINDOW = 90;   // 1.5 seconds
+function registerHit(src, victim, dmg) {
+  const c = src.combo;
+  if (c.timer > 0) { c.hits++; c.dmg += dmg; }          // still inside the window: combo grows
+  else { c.hits = 1; c.dmg = dmg; }                     // window expired: a new combo starts
+  c.timer = COMBO_WINDOW;
+  src.bestCombo = Math.max(src.bestCombo, c.hits);
+  victim.combo.timer = 0; victim.combo.hits = 0;        // getting hit breaks your own combo
+}
+
+function startRound() {
+  fighters.forEach(f => f.reset());
+  projectiles = []; sparks = [];
+  roundOver = false; winner = null; hitstop = 0; shake = 0;
+  endTimer = 0; intro = 120;
+  timer = ROUND_TIME * 60; timeUp = false;
+}
+// loser === null means a draw (only possible when time runs out with equal health)
+function endRound(loser, byTime) {
+  if (roundOver) return;
+  roundOver = true; endTimer = 0; timeUp = !!byTime;
+  if (!loser) { winner = null; matchOver = false; return; }
+  winner = loser === P1 ? P2 : P1;
+  winner.wins++;
+  playVictory();   // the only sound in the game: plays when someone wins the round
+  matchOver = winner.wins >= ROUNDS_TO_WIN;
+}
+function nextRound() {
+  if (matchOver) { P1.wins = P2.wins = 0; round = 1; matchOver = false; }
+  else round++;
+  startRound();
+}
+
+function spawnSparks(x, y) {
+  for (let i = 0; i < 12; i++) {
+    const ang = Math.random() * 6.28, sp = 2 + Math.random() * 5;
+    sparks.push({ x, y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp, life: 14 + Math.random() * 8 });
+  }
+}
+
+// ============================================================
+//  Update
+// ============================================================
+function update() {
+  if (intro > 0) intro--;
+  if (roundOver) {
+    endTimer++;
+    if (!matchOver && endTimer > 240) { nextRound(); return; }   // auto-advance after 4s
+  }
+  if (hitstop > 0) { hitstop--; return; }
+
+  // round timer — most damage taken loses when it runs out
+  if (!roundOver && intro <= 0 && --timer <= 0) {
+    timer = 0;
+    const diff = P1.hp - P2.hp;
+    endRound(diff === 0 ? null : (diff < 0 ? P1 : P2), true);
+  }
+  for (const f of fighters) if (f.combo.timer > 0) f.combo.timer--;   // combo window ticks down
+  P1.update(P2); P2.update(P1);
+
+  // keep fighters from overlapping (push boxes)
+  if (P1.onGround && P2.onGround) {
+    const d = P2.x - P1.x, min = 44;
+    if (Math.abs(d) < min) {
+      const push = (min - Math.abs(d)) / 2, s = d >= 0 ? 1 : -1;
+      P1.x -= s * push; P2.x += s * push;
+    }
+  }
+
+  // projectiles
+  for (const p of projectiles) {
+    p.x += p.vx;
+    const box = { x: p.x - p.size / 2, y: p.y - p.size / 2, w: p.size, h: p.size };
+    p.box = box;
+    if (p.x < -50 || p.x > W + 50) p.dead = true;
+    const target = p.owner === P1 ? P2 : P1;
+    if (!p.dead && rectsOverlap(box, target.hurtbox())) {
+      p.dead = true;
+      const fake = { facing: Math.sign(p.vx), fighter: p.owner };   // fighter = who threw it (for combo tracking)
+      target.takeHit(p.kind, fake, box);
+    }
+  }
+  // fireballs cancel each other
+  for (const a of projectiles) for (const b of projectiles)
+    if (a !== b && !a.dead && !b.dead && a.owner !== b.owner && a.box && b.box && rectsOverlap(a.box, b.box)) {
+      a.dead = b.dead = true; spawnSparks((a.x + b.x) / 2, a.y);
+    }
+  projectiles = projectiles.filter(p => !p.dead);
+
+  for (const s of sparks) { s.x += s.vx; s.y += s.vy; s.vy += 0.2; s.life--; }
+  sparks = sparks.filter(s => s.life > 0);
+  if (shake > 0) shake *= 0.8;
+}
+
+// ============================================================
+//  Draw
+// ============================================================
+function drawBox(b, col) {
+  ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.strokeRect(b.x, b.y, b.w, b.h);
+  ctx.fillStyle = col.replace('1)', '.18)'); ctx.fillRect(b.x, b.y, b.w, b.h);
+}
+
+// ---------- retro / blocky UI helpers ----------
+const FONT = '"Press Start 2P", "Courier New", monospace';
+
+// rectangle with chopped (stair-step) corners
+function notch(x, y, w, h, col, n) {
+  ctx.fillStyle = col;
+  ctx.fillRect(x + n, y, w - 2 * n, h);
+  ctx.fillRect(x, y + n, w, h - 2 * n);
+}
+
+function pixText(t, x, y, size, col, align) {
+  ctx.textAlign = align || 'left'; ctx.font = size + 'px ' + FONT;
+  const o = Math.max(2, Math.round(size / 8));
+  ctx.fillStyle = '#000';
+  ctx.fillText(t, x + o, y + o);                 // hard drop shadow
+  ctx.fillStyle = col; ctx.fillText(t, x, y);
+}
+
+// segmented health bar: 20 chunky blocks
+function drawBar(f, x, align) {
+  const w = 380, h = 28, segs = 20, ratio = f.hp / CONFIG.health.max;
+  const fy = 24;
+  notch(x - 6 + 5, fy + 5, w + 12, h + 12, '#000', 4);        // shadow
+  notch(x - 6, fy, w + 12, h + 12, '#fff', 4);                // white frame
+  notch(x - 3, fy + 3, w + 6, h + 6, '#000', 3);              // black well
+  const n = Math.ceil(ratio * segs), sw = w / segs;
+  const low = ratio <= 0.25, blink = low && Math.floor(Date.now() / 150) % 2 === 0;
+  const base = ratio > 0.5 ? '#f2c230' : ratio > 0.25 ? '#ff8a1f' : (blink ? '#ffffff' : '#e8241c');
+  const hi   = ratio > 0.5 ? '#fff29a' : ratio > 0.25 ? '#ffc26a' : '#ff8a80';
+  for (let i = 0; i < segs; i++) {
+    const on = align === 'left' ? i < n : i >= segs - n;
+    const sx = x + i * sw, sy = fy + 6;
+    ctx.fillStyle = on ? base : '#3a1020';
+    ctx.fillRect(sx + 1, sy, sw - 3, h - 6);
+    if (on) { ctx.fillStyle = hi; ctx.fillRect(sx + 1, sy, sw - 3, 6); }   // pixel highlight
+  }
+  const label = f.name + ' ' + Math.ceil(f.hp) + '/' + CONFIG.health.max;
+  pixText(label, align === 'left' ? x : x + w, 84, 12, '#fff', align);
+}
+
+// retro night city: stepped sky bands, stars, pixel moon, skyline with lit windows, tiled floor
+function drawBackground() {
+  const bands = ['#0b0620', '#150a30', '#200d40', '#2e1050', '#43125e', '#5c1568', '#7a1a70'];
+  const bh = GROUND / bands.length;
+  bands.forEach((c, i) => { ctx.fillStyle = c; ctx.fillRect(-20, i * bh - 1, W + 40, bh + 2); });
+  ctx.fillStyle = '#fff';                                                       // stars
+  for (let i = 0; i < 45; i++) { const s = i % 5 === 0 ? 4 : 2; ctx.fillRect((i * 137) % W, 20 + (i * 71) % 250, s, s); }
+  notch(780, 170, 72, 72, '#f4f1c8', 14);                                       // moon
+  ctx.fillStyle = '#d6d2a0'; ctx.fillRect(800, 190, 12, 12); ctx.fillRect(820, 214, 8, 8);
+  for (let i = 0; i < 16; i++) {                                                // skyline
+    const x = i * 62 - 10, h = 80 + (i * 53) % 150;
+    ctx.fillStyle = '#12081f'; ctx.fillRect(x, GROUND - h, 56, h);
+    for (let r = 0; r < h / 18 - 1; r++) for (let c = 0; c < 3; c++)
+      if ((i * 7 + r * 3 + c * 5) % 4 === 0) { ctx.fillStyle = '#ffd54a'; ctx.fillRect(x + 8 + c * 16, GROUND - h + 10 + r * 18, 8, 10); }
+  }
+  ctx.fillStyle = '#1a0c2e'; ctx.fillRect(-20, GROUND, W + 40, H - GROUND + 20);   // floor
+  ctx.fillStyle = '#2f1650';
+  for (let x = 0; x < W; x += 80) ctx.fillRect(x, GROUND + 4, 4, H - GROUND);       // floor tile lines
+  ctx.fillRect(0, GROUND + 40, W, 4); ctx.fillRect(0, GROUND + 80, W, 4);
+}
+
+function draw() {
+  ctx.save();
+  if (shake > 0.5) ctx.translate((Math.random() - .5) * shake, (Math.random() - .5) * shake);
+
+  // background
+  drawBackground();
+  ctx.fillStyle = '#fff'; ctx.fillRect(-20, GROUND, W + 40, 4);        // floor line
+
+  fighters.forEach(f => f.draw());
+
+  // fireballs
+  for (const p of projectiles) {
+    const r = p.size / 2;
+    if (p.kind === 'snowball') {                       // blocky pixel snowball
+      notch(p.x - r - 3, p.y - r - 3, p.size + 6, p.size + 6, '#000', 5);
+      notch(p.x - r, p.y - r, p.size, p.size, '#9fd8ff', 4);
+      notch(p.x - r + 4, p.y - r + 4, p.size - 8, p.size - 8, '#fff', 3);
+      continue;
+    }
+    const gr = ctx.createRadialGradient(p.x, p.y, 2, p.x, p.y, r);
+    gr.addColorStop(0, '#fff'); gr.addColorStop(.4, '#ffd54a'); gr.addColorStop(1, 'rgba(255,80,20,0)');
+    ctx.fillStyle = gr; ctx.beginPath(); ctx.arc(p.x, p.y, r + 6, 0, 7); ctx.fill();
+    ctx.fillStyle = 'rgba(255,120,30,.5)';
+    ctx.beginPath(); ctx.ellipse(p.x - Math.sign(p.vx) * 22, p.y, 22, 10, 0, 0, 7); ctx.fill();
+  }
+
+  for (const s of sparks) { ctx.fillStyle = `rgba(255,230,120,${s.life / 20})`; ctx.fillRect(s.x, s.y, 4, 4); }
+
+  // hitbox debug view
+  if (showBoxes) {
+    for (const f of fighters) {
+      drawBox(f.hurtbox(), 'rgba(60,255,90,1)');
+      const hb = f.hitbox(); if (hb) drawBox(hb, 'rgba(255,50,50,1)');
+    }
+    for (const p of projectiles) if (p.box) drawBox(p.box, 'rgba(255,50,50,1)');
+  }
+  ctx.restore();
+
+  // HUD
+  drawBar(P1, 40, 'left'); drawBar(P2, W - 40 - 380, 'right');
+  pixText('STREET LIGHTER', W / 2, 18, 14, '#ffd54a', 'center');   // game title above the bars
+  drawPips(P1, 40, 'left'); drawPips(P2, W - 40, 'right');
+
+  // combo counter + best combo of the round, one per side
+  for (const [f, cx, al] of [[P1, 40, 'left'], [P2, W - 40, 'right']]) {
+    pixText('BEST COMBO ' + f.bestCombo, cx, 140, 10, '#fff', al);
+    if (f.combo.hits >= 2 && f.combo.timer > 0) {
+      const hot = f.combo.hits >= 4 ? '#ff4a3a' : f.combo.hits >= 3 ? '#ff9a2a' : '#ffd54a';
+      pixText(f.combo.hits + ' HITS!', cx, 200, 28, hot, al);
+      pixText(f.combo.dmg + ' DAMAGE', cx, 226, 12, '#fff', al);
+    }
+  }
+
+  // timer box (flashes red in the last 10 seconds)
+  {
+    const secs = Math.ceil(timer / 60);
+    const hot = secs <= 10 && !roundOver && intro <= 0 && Math.floor(Date.now() / 250) % 2 === 0;
+    notch(W / 2 - 46 + 4, 28 + 4, 92, 44, '#000', 4);
+    notch(W / 2 - 46, 28, 92, 44, '#fff', 4);
+    notch(W / 2 - 43, 31, 86, 38, '#000', 3);
+    ctx.textBaseline = 'middle';
+    pixText(String(secs), W / 2, 51, 24, hot ? '#ff4a3a' : '#ffd54a', 'center');
+    ctx.textBaseline = 'alphabetic';
+  }
+
+  // round banner
+  if (intro > 0 && !roundOver) {
+    bigText(intro > 60 ? 'ROUND ' + round : 'FIGHT!', W / 2, 230, 64, intro > 60 ? '#fff' : '#ffd54a');
+  }
+
+  // round over: K.O. + VICTORY / DEFEAT sign on each side
+  if (roundOver) {
+    const pop = Math.min(1, endTimer / 12);
+    bigText(timeUp ? 'TIME UP!' : 'K.O.!', W / 2, 170, 72, '#ff4a3a');
+    for (const f of fighters) {
+      const cx = f === P1 ? W * 0.25 : W * 0.75;
+      drawSign(!winner ? 'DRAW' : f === winner ? 'VICTORY' : 'DEFEAT', cx, 270, f === winner, pop);
+    }
+    const msg = matchOver ? winner.name + ' WINS THE MATCH! PRESS ENTER'
+                          : 'NEXT ROUND...';
+    pixText(msg, W / 2, 350, 14, '#fff', 'center');
+  }
+}
+
+// big pixel-font text with a thick black outline + hard shadow
+function bigText(t, x, y, size, col) {
+  ctx.textAlign = 'center'; ctx.font = size + 'px ' + FONT;
+  const o = Math.max(3, Math.round(size / 9));
+  ctx.fillStyle = '#000';
+  for (const [dx, dy] of [[-o,0],[o,0],[0,-o],[0,o],[-o,-o],[o,-o],[-o,o],[o,o],[o*1.5,o*1.5]])
+    ctx.fillText(t, x + dx, y + dy);
+  ctx.fillStyle = col; ctx.fillText(t, x, y);
+}
+
+// blocky arcade sign (chopped corners, hard shadow, rivets, stepped pop-in)
+function drawSign(text, cx, cy, win, pop) {
+  const p = Math.max(0.25, Math.round(pop * 4) / 4);      // scale in chunky steps
+  ctx.save();
+  ctx.translate(cx, cy); ctx.scale(p, p);
+  const w = 310, h = 96;
+  notch(-w / 2 + 7, -h / 2 + 7, w, h, '#000', 10);                          // shadow
+  notch(-w / 2, -h / 2, w, h, '#000', 10);                                  // outline
+  notch(-w / 2 + 4, -h / 2 + 4, w - 8, h - 8, win ? '#ffffff' : '#ff7a6a', 8);   // trim
+  notch(-w / 2 + 9, -h / 2 + 9, w - 18, h - 18, win ? '#d49a00' : '#5a0e14', 6); // body
+  ctx.fillStyle = win ? '#ffd54a' : '#7a1620';                               // lighter top half
+  ctx.fillRect(-w / 2 + 15, -h / 2 + 12, w - 30, (h - 24) / 2);
+  ctx.fillStyle = '#000';                                                    // rivets
+  for (const sx of [-1, 1]) for (const sy of [-1, 1])
+    ctx.fillRect(sx * (w / 2 - 20) - 3, sy * (h / 2 - 16) - 3, 6, 6);
+  ctx.textBaseline = 'middle';
+  bigText(text, 0, 4, 26, win ? '#fff' : '#ffb3a6');
+  ctx.restore();
+}
+
+// round-win pips under each health bar (square blocks)
+function drawPips(f, x, align) {
+  for (let i = 0; i < ROUNDS_TO_WIN; i++) {
+    const px = align === 'left' ? x + i * 26 : x - 18 - i * 26, py = 98;
+    ctx.fillStyle = '#000'; ctx.fillRect(px + 3, py + 3, 18, 18);          // shadow
+    ctx.fillStyle = '#fff'; ctx.fillRect(px, py, 18, 18);
+    ctx.fillStyle = i < f.wins ? '#f2c230' : '#2a1020'; ctx.fillRect(px + 3, py + 3, 12, 12);
+    if (i < f.wins) { ctx.fillStyle = '#fff29a'; ctx.fillRect(px + 3, py + 3, 12, 4); }
+  }
+}
+
+// make sure the pixel font is fetched (canvas alone won't trigger it)
+if (document.fonts) document.fonts.load('16px "Press Start 2P"');
+
+// fixed 60 fps loop
+let last = performance.now(), acc = 0;
+function loop(now) {
+  acc += Math.min(100, now - last); last = now;
+  while (acc >= 1000 / 60) { update(); acc -= 1000 / 60; }
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
